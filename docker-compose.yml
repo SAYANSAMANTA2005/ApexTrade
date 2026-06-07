@@ -1,0 +1,150 @@
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# ApexTrade — Load-Balanced Docker Compose
+#
+# Services:
+#   db        — PostgreSQL database
+#   redis     — Redis (cache + Socket.IO pub/sub + price sync Pub/Sub)
+#   simulator — Single price-engine instance (START_SIMULATOR=true)
+#   backend   — Scalable API/WS replica pool (START_SIMULATOR=false)
+#   nginx     — Load balancer (host port 5000 → backend pool)
+#   frontend  — Vite dev server (host port 5173)
+#
+# Scaling replicas:
+#   docker-compose up --build --scale backend=3
+# ──────────────────────────────────────────────────────────────────────────────
+
+services:
+
+  # ─── PostgreSQL ─────────────────────────────────────────────────────────────
+  db:
+    image: postgres:15-alpine
+    container_name: stock-simulator-db
+    environment:
+      POSTGRES_USER: trading_user
+      POSTGRES_PASSWORD: trading_password
+      POSTGRES_DB: trading_simulator
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./backend/src/schema.sql:/docker-entrypoint-initdb.d/init.sql
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trading_user -d trading_simulator"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ─── Redis ──────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: stock-simulator-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ─── Simulator (single price-engine instance) ────────────────────────────
+  # Responsible for: generating prices (GBM), updating Redis, publishing
+  # Pub/Sub updates, matching limit orders, and broadcasting Socket.IO events.
+  # Does NOT expose a port to the host — internal traffic only.
+  simulator:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: stock-simulator-engine
+    environment:
+      - PORT=5000
+      - DATABASE_URL=postgres://trading_user:trading_password@db:5432/trading_simulator
+      - REDIS_URL=redis://redis:6379
+      - JWT_SECRET=super_secret_trading_token_key_1337
+      - NODE_ENV=development
+      - START_SIMULATOR=true          # ← This instance drives the price engine
+      - INSTANCE_ID=simulator
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./backend:/app
+      - /app/node_modules
+    restart: unless-stopped
+
+  # ─── Backend API replicas (load-balanced) ────────────────────────────────
+  # Each replica:
+  #   • Serves HTTP REST API requests
+  #   • Accepts WebSocket (Socket.IO) connections
+  #   • Shares Socket.IO state via Redis adapter (pub/sub)
+  #   • Keeps activeStocks in sync via stock_price_updates Pub/Sub channel
+  #   • Does NOT run the price simulation loop
+  #
+  # Scale with:  docker-compose up --scale backend=3
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    # No container_name — Docker Compose auto-names replicas (backend_1, backend_2 …)
+    # No host port mapping — traffic comes via Nginx only
+    environment:
+      - PORT=5000
+      - DATABASE_URL=postgres://trading_user:trading_password@db:5432/trading_simulator
+      - REDIS_URL=redis://redis:6379
+      - JWT_SECRET=super_secret_trading_token_key_1337
+      - NODE_ENV=development
+      - START_SIMULATOR=false         # ← API replica — no price engine
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      simulator:
+        condition: service_started    # Wait for simulator to start first
+    volumes:
+      - ./backend:/app
+      - /app/node_modules
+    restart: unless-stopped
+
+  # ─── Nginx Load Balancer ─────────────────────────────────────────────────
+  # Listens on host port 5000 (same port the old single backend used).
+  # Frontend's VITE_API_URL=http://localhost:5000 requires zero changes.
+  nginx:
+    image: nginx:alpine
+    container_name: stock-simulator-nginx
+    ports:
+      - "5000:5000"                   # Host 5000 → Nginx → backend pool
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - backend
+      - simulator
+    restart: unless-stopped
+
+  # ─── Frontend ──────────────────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: stock-simulator-frontend
+    ports:
+      - "5173:5173"
+    environment:
+      - VITE_API_URL=http://192.168.0.100:5000   # Points to Nginx (load balancer)
+    depends_on:
+      - nginx
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
